@@ -5,6 +5,7 @@ import { StatsDashboard } from "./components/StatsDashboard";
 import { PrintControls, PrintSettings } from "./components/PrintControls";
 import { MathRenderer } from "./components/MathRenderer";
 import { QuestionDiagram } from "./components/QuestionDiagram";
+import { QuestionImages } from "./components/QuestionImages";
 import { PapersSimulator } from "./components/PapersSimulator";
 import { loadImported, saveImported, mergeById } from "./lib/importedStore";
 
@@ -33,17 +34,24 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<"interactive" | "typeset" | "papers" | "import">("interactive");
 
   // Previous-year questions imported from PDFs (stored in this browser)
-  const [importedQuestions, setImportedQuestions] = useState<Question[]>(() => loadImported());
-  const handleAddImported = (qs: Question[]) => {
+  const [importedQuestions, setImportedQuestions] = useState<Question[]>([]);
+  useEffect(() => {
+    let alive = true;
+    loadImported().then((qs) => alive && setImportedQuestions(qs));
+    return () => {
+      alive = false;
+    };
+  }, []);
+  const handleAddImported = async (qs: Question[]) => {
     const next = mergeById(importedQuestions, qs);
-    if (!saveImported(next)) {
-      alert("Browser storage is full, so these questions will be lost on refresh. Use Export JSON to keep a copy.");
-    }
     setImportedQuestions(next);
+    if (!(await saveImported(next))) {
+      alert("Browser storage refused to save these questions, so they will be lost on refresh. Use Export JSON to keep a copy.");
+    }
   };
-  const handleClearImported = () => {
-    saveImported([]);
+  const handleClearImported = async () => {
     setImportedQuestions([]);
+    await saveImported([]);
     if (selectedPaperId === "ImportedPYQ") setSelectedPaperId("All");
   };
 
@@ -113,7 +121,8 @@ export default function App() {
       "Volume V — Programming, Data Structures & Algorithms": 5,
       "Volume VI — Database Management Systems": 5,
       "Volume VII — Machine Learning": 5,
-      "Volume VIII — Artificial Intelligence": 5
+      "Volume VIII — Artificial Intelligence": 5,
+      "Volume IX — Outside GATE DA Syllabus": 0
     }
   });
 
@@ -774,6 +783,7 @@ export default function App() {
                               {q.diagramType && (
                                 <QuestionDiagram type={q.diagramType} />
                               )}
+                              <QuestionImages images={q.images} />
 
                               {/* Options */}
                               {q.options && q.options.length > 0 && (
@@ -993,6 +1003,7 @@ export default function App() {
                                         <QuestionDiagram type={q.diagramType} />
                                       </div>
                                     )}
+                                    <QuestionImages images={q.images} />
 
                                     {/* Vertically aligned checkboxes */}
                                     {q.options && q.options.length > 0 && (
@@ -1067,6 +1078,7 @@ export default function App() {
                                 <QuestionDiagram type={q.diagramType} />
                               </div>
                             )}
+                            <QuestionImages images={q.images} />
 
                             {/* Vertically aligned checkboxes */}
                             {q.options && q.options.length > 0 && (

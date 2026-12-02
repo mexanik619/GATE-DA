@@ -1,0 +1,1510 @@
+diff --git a/api/categorize.ts b/api/categorize.ts
+index efc6661..123d0b9 100644
+--- a/api/categorize.ts
++++ b/api/categorize.ts
+@@ -1,13 +1,16 @@
+ import type { VercelRequest, VercelResponse } from "@vercel/node";
+ 
+-// Gemini is used for ONE job only: attach labels (subject, topic, difficulty) to questions
++// Gemini is used for ONE job only: attach labels (subject, topic, difficulty, type, marks) to questions
+ // that already exist. It never receives a request to rewrite, solve or return question text,
+-// and this endpoint only ever returns {id, subject, topic, difficulty}.
++// and this endpoint only ever returns {id, subject, topic, difficulty, type, marks}.
++// Questions that contain a figure can come with small images so the model can actually see the diagram.
+ 
+ export const config = { maxDuration: 60 };
+ 
+ const MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+ const MAX_BATCH = 25; // questions per request (keeps body + output small)
++const MAX_IMAGES_PER_Q = 2;
++const MAX_IMAGE_B64 = 400_000; // characters of base64 per image (~300 KB)
+ const MAX_TEXT = 2500; // characters of question text sent per question
+ 
+ // KEEP IN SYNC with src/lib/taxonomy.ts. Subject names must match the strings used in
+@@ -87,6 +90,16 @@ const TAXONOMY: Record<string, string[]> = {
+     "Reasoning Under Uncertainty",
+     "Other",
+   ],
++  "Volume IX — Outside GATE DA Syllabus": [
++    "Theory of Computation",
++    "Operating Systems",
++    "Computer Networks",
++    "Compiler Design",
++    "Computer Organization & Architecture",
++    "Digital Logic",
++    "Discrete Mathematics",
++    "Other",
++  ],
+ };
+ 
+ const ALL_SUBJECTS = Object.keys(TAXONOMY);
+@@ -94,36 +107,71 @@ const ALL_TOPICS = Array.from(new Set(Object.values(TAXONOMY).flat()));
+ 
+ type InQuestion = {
+   id: string;
++  qNo?: string;
+   marks?: number;
++  marksFromHeader?: boolean;
+   type?: string;
+   questionText: string;
+   options?: string[];
++  images?: string[]; // data URLs (jpeg/png), small thumbnails of the figures
+ };
+ 
+-type Label = { id: string; subject: string; topic: string; difficulty: number };
++type QType = "MCQ" | "MSQ" | "NAT";
++type Label = { id: string; subject: string; topic: string; difficulty: number; type: QType; marks: 1 | 2 };
++
++const IMG_RE = /^data:(image\/(?:jpeg|png));base64,([A-Za-z0-9+/=]+)$/;
++
++function cleanImages(images: unknown): { mime: string; data: string }[] {
++  if (!Array.isArray(images)) return [];
++  const out: { mime: string; data: string }[] = [];
++  for (const img of images.slice(0, MAX_IMAGES_PER_Q)) {
++    if (typeof img !== "string") continue;
++    const m = IMG_RE.exec(img);
++    if (m && m[2].length <= MAX_IMAGE_B64) out.push({ mime: m[1], data: m[2] });
++  }
++  return out;
++}
+ 
+ function buildPrompt(batch: InQuestion[]): string {
+   const taxonomyText = ALL_SUBJECTS.map((s) => `- ${s}: ${TAXONOMY[s].join(" | ")}`).join("\n");
+ 
+   const items = batch.map((q) => ({
+     id: q.id,
+-    marks: q.marks ?? 1,
+-    type: q.type ?? "MCQ",
++    questionNumber: q.qNo ?? null,
+     question: q.questionText.slice(0, MAX_TEXT),
+     options: (q.options ?? []).map((o) => o.slice(0, 400)),
++    hasFigureImage: cleanImages(q.images).length > 0,
++    // Hints from the PDF parser. They are guesses and you may override them.
++    parserHint: {
++      type: q.type ?? null,
++      marks: q.marks ?? null,
++      marksCameFromSectionHeader: !!q.marksFromHeader,
++    },
+   }));
+ 
+-  return `You are labelling previous-year GATE Data Science & AI (DA) exam questions.
++  return `You are labelling previous-year GATE exam questions for a GATE Data Science & AI (DA) question bank.
+ 
+ YOUR ONLY TASK is to attach labels. Do NOT rewrite, correct, solve or summarise any question, and do NOT return any question text.
+ 
+ For each question return:
+ - "id": copy it exactly as given.
+-- "subject": the single best-fitting subject, chosen from the list below.
+-- "topic": the single best-fitting topic, chosen from the topics listed under that subject. Use "Other" only if nothing fits.
+-- "difficulty": an integer from 1 to 5.
++- "subject": the single best-fitting subject from the list below. The paper may be a CS/other-branch paper: if the question is not in the GATE DA syllabus, use the "Outside GATE DA Syllabus" subject.
++- "topic": the single best-fitting topic from the topics listed under that subject. Use "Other" only if nothing fits.
++- "difficulty": integer 1-5 (rubric below).
++- "type": "MCQ", "MSQ" or "NAT".
++- "marks": 1 or 2.
++
++Question type:
++- NAT = the answer is a number to be typed in; there are no answer options.
++- MSQ = one OR MORE options can be correct. Strong signals: "one or more", "is/are", "are/is", "select all", "which of the following statements are correct".
++- MCQ = exactly one option is correct (usually "Which one of the following...", "is", "the value of ...").
++- If a figure image shows the options, the question still has options: it is MCQ or MSQ, not NAT.
+ 
+-Difficulty rubric (judge how hard it is for a well-prepared GATE DA candidate; the marks value is a hint, not a rule):
++Marks (1 or 2):
++- Use the parser hint when "marksCameFromSectionHeader" is true: it was read from the paper itself.
++- Otherwise use the standard GATE layout by questionNumber: Q1-Q5 = 1 mark, Q6-Q10 = 2 marks, Q11-Q35 = 1 mark, Q36-Q65 = 2 marks. If questionNumber is missing, judge from the amount of work required.
++
++Difficulty rubric (judge how hard it is for a well-prepared GATE candidate; marks are a hint, not a rule):
+ 1 = direct recall or a single formula/definition
+ 2 = one-step application
+ 3 = multi-step reasoning or a moderate calculation
+@@ -133,7 +181,7 @@ Difficulty rubric (judge how hard it is for a well-prepared GATE DA candidate; t
+ Allowed subjects and topics:
+ ${taxonomyText}
+ 
+-The text may contain extraction noise from a PDF (flattened maths, odd spacing). Label based on the most likely intended meaning.
++The text may contain extraction noise from a PDF (flattened maths, odd spacing, stray axis labels). Where "hasFigureImage" is true, the figure image(s) for that question follow the JSON, each introduced by its id: look at them. Label based on the most likely intended meaning.
+ 
+ Questions (JSON):
+ ${JSON.stringify(items)}`;
+@@ -148,15 +196,25 @@ const RESPONSE_SCHEMA = {
+       subject: { type: "STRING", enum: ALL_SUBJECTS },
+       topic: { type: "STRING", enum: ALL_TOPICS },
+       difficulty: { type: "INTEGER" },
++      type: { type: "STRING", enum: ["MCQ", "MSQ", "NAT"] },
++      marks: { type: "INTEGER" },
+     },
+-    required: ["id", "subject", "topic", "difficulty"],
+-    propertyOrdering: ["id", "subject", "topic", "difficulty"],
++    required: ["id", "subject", "topic", "difficulty", "type", "marks"],
++    propertyOrdering: ["id", "subject", "topic", "difficulty", "type", "marks"],
+   },
+ };
+ 
+-async function callGemini(prompt: string, apiKey: string): Promise<string> {
++async function callGemini(batch: InQuestion[], apiKey: string): Promise<string> {
+   const url = `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`;
+ 
++  const parts: any[] = [{ text: buildPrompt(batch) }];
++  for (const q of batch) {
++    const imgs = cleanImages(q.images);
++    if (imgs.length === 0) continue;
++    parts.push({ text: `Figure image(s) for question id ${q.id}:` });
++    for (const img of imgs) parts.push({ inlineData: { mimeType: img.mime, data: img.data } });
++  }
++
+   for (let attempt = 0; attempt < 2; attempt++) {
+     const controller = new AbortController();
+     const timer = setTimeout(() => controller.abort(), 50_000);
+@@ -168,7 +226,7 @@ async function callGemini(prompt: string, apiKey: string): Promise<string> {
+           "x-goog-api-key": apiKey, // header, not ?key=, so the key never appears in URLs/logs
+         },
+         body: JSON.stringify({
+-          contents: [{ parts: [{ text: prompt }] }],
++          contents: [{ parts }],
+           generationConfig: {
+             temperature: 0,
+             maxOutputTokens: 4096,
+@@ -196,6 +254,21 @@ async function callGemini(prompt: string, apiKey: string): Promise<string> {
+   throw new Error("Gemini is rate-limited or unavailable. Try again shortly.");
+ }
+ 
++/** Keep the AI's type honest against what we can actually see: options and figures. */
++function reconcileType(aiType: unknown, q: InQuestion): QType {
++  const hasOptions = (q.options?.length ?? 0) >= 2;
++  const hasFigure = cleanImages(q.images).length > 0;
++  let t: QType = aiType === "MSQ" || aiType === "NAT" || aiType === "MCQ" ? aiType : ((q.type as QType) ?? "MCQ");
++  if (hasOptions && t === "NAT") t = q.type === "MSQ" ? "MSQ" : "MCQ"; // options present => not NAT
++  if (!hasOptions && !hasFigure && t !== "NAT") t = "NAT"; // nothing to choose from => NAT
++  return t;
++}
++
++function reconcileMarks(aiMarks: unknown, q: InQuestion): 1 | 2 {
++  if (q.marksFromHeader && (q.marks === 1 || q.marks === 2)) return q.marks; // read from the paper itself
++  return Math.round(Number(aiMarks)) === 2 ? 2 : Math.round(Number(aiMarks)) === 1 ? 1 : q.marks === 2 ? 2 : 1;
++}
++
+ export default async function handler(req: VercelRequest, res: VercelResponse) {
+   if (req.method !== "POST") {
+     res.setHeader("Allow", "POST");
+@@ -218,10 +291,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
+     return res.status(400).json({ error: "Each question needs a string `id` and `questionText`." });
+   }
+ 
+-  const sentIds = new Set(input.map((q) => q.id));
++  const byId = new Map(input.map((q) => [q.id, q]));
+ 
+   try {
+-    const raw = await callGemini(buildPrompt(input), apiKey);
++    const raw = await callGemini(input, apiKey);
+     const parsed = JSON.parse(raw);
+     if (!Array.isArray(parsed)) throw new Error("Unexpected response shape.");
+ 
+@@ -230,7 +303,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
+ 
+     for (const item of parsed) {
+       if (!item || typeof item.id !== "string") continue;
+-      if (!sentIds.has(item.id) || seen.has(item.id)) continue; // ignore invented/duplicate ids
++      const q = byId.get(item.id);
++      if (!q || seen.has(item.id)) continue; // ignore invented/duplicate ids
+       if (!ALL_SUBJECTS.includes(item.subject)) continue;
+ 
+       const topic = TAXONOMY[item.subject].includes(item.topic) ? item.topic : "Other";
+@@ -238,10 +312,17 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
+       const difficulty = Number.isFinite(d) ? Math.min(5, Math.max(1, d)) : 3;
+ 
+       seen.add(item.id);
+-      results.push({ id: item.id, subject: item.subject, topic, difficulty });
++      results.push({
++        id: item.id,
++        subject: item.subject,
++        topic,
++        difficulty,
++        type: reconcileType(item.type, q),
++        marks: reconcileMarks(item.marks, q),
++      });
+     }
+ 
+-    const failed = [...sentIds].filter((id) => !seen.has(id));
++    const failed = [...byId.keys()].filter((id) => !seen.has(id));
+     return res.status(200).json({ results, failed });
+   } catch (err: any) {
+     console.error("categorize failed:", err?.message);
+diff --git a/src/App.tsx b/src/App.tsx
+index d238379..9c3734b 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -5,6 +5,7 @@ import { StatsDashboard } from "./components/StatsDashboard";
+ import { PrintControls, PrintSettings } from "./components/PrintControls";
+ import { MathRenderer } from "./components/MathRenderer";
+ import { QuestionDiagram } from "./components/QuestionDiagram";
++import { QuestionImages } from "./components/QuestionImages";
+ import { PapersSimulator } from "./components/PapersSimulator";
+ import { loadImported, saveImported, mergeById } from "./lib/importedStore";
+ 
+@@ -33,17 +34,24 @@ export default function App() {
+   const [activeTab, setActiveTab] = useState<"interactive" | "typeset" | "papers" | "import">("interactive");
+ 
+   // Previous-year questions imported from PDFs (stored in this browser)
+-  const [importedQuestions, setImportedQuestions] = useState<Question[]>(() => loadImported());
+-  const handleAddImported = (qs: Question[]) => {
++  const [importedQuestions, setImportedQuestions] = useState<Question[]>([]);
++  useEffect(() => {
++    let alive = true;
++    loadImported().then((qs) => alive && setImportedQuestions(qs));
++    return () => {
++      alive = false;
++    };
++  }, []);
++  const handleAddImported = async (qs: Question[]) => {
+     const next = mergeById(importedQuestions, qs);
+-    if (!saveImported(next)) {
+-      alert("Browser storage is full, so these questions will be lost on refresh. Use Export JSON to keep a copy.");
+-    }
+     setImportedQuestions(next);
++    if (!(await saveImported(next))) {
++      alert("Browser storage refused to save these questions, so they will be lost on refresh. Use Export JSON to keep a copy.");
++    }
+   };
+-  const handleClearImported = () => {
+-    saveImported([]);
++  const handleClearImported = async () => {
+     setImportedQuestions([]);
++    await saveImported([]);
+     if (selectedPaperId === "ImportedPYQ") setSelectedPaperId("All");
+   };
+ 
+@@ -113,7 +121,8 @@ export default function App() {
+       "Volume V — Programming, Data Structures & Algorithms": 5,
+       "Volume VI — Database Management Systems": 5,
+       "Volume VII — Machine Learning": 5,
+-      "Volume VIII — Artificial Intelligence": 5
++      "Volume VIII — Artificial Intelligence": 5,
++      "Volume IX — Outside GATE DA Syllabus": 0
+     }
+   });
+ 
+@@ -774,6 +783,7 @@ export default function App() {
+                               {q.diagramType && (
+                                 <QuestionDiagram type={q.diagramType} />
+                               )}
++                              <QuestionImages images={q.images} />
+ 
+                               {/* Options */}
+                               {q.options && q.options.length > 0 && (
+@@ -993,6 +1003,7 @@ export default function App() {
+                                         <QuestionDiagram type={q.diagramType} />
+                                       </div>
+                                     )}
++                                    <QuestionImages images={q.images} />
+ 
+                                     {/* Vertically aligned checkboxes */}
+                                     {q.options && q.options.length > 0 && (
+@@ -1067,6 +1078,7 @@ export default function App() {
+                                 <QuestionDiagram type={q.diagramType} />
+                               </div>
+                             )}
++                            <QuestionImages images={q.images} />
+ 
+                             {/* Vertically aligned checkboxes */}
+                             {q.options && q.options.length > 0 && (
+diff --git a/src/components/PapersSimulator.tsx b/src/components/PapersSimulator.tsx
+index e1a8a3b..8276d11 100644
+--- a/src/components/PapersSimulator.tsx
++++ b/src/components/PapersSimulator.tsx
+@@ -3,6 +3,7 @@ import { ExamPaper, historicPapers } from "../data/papers";
+ import { Question, generalAptitudeQuestions, getQuestionsForPaper } from "../data/questions";
+ import { MathRenderer } from "./MathRenderer";
+ import { QuestionDiagram } from "./QuestionDiagram";
++import { QuestionImages } from "./QuestionImages";
+ import {
+   BookOpen,
+   Clock,
+@@ -258,6 +259,7 @@ export function PapersSimulator({
+                     <QuestionDiagram type={activeTest.questions[activeTest.currentIndex].diagramType!} />
+                   </div>
+                 )}
++                <QuestionImages images={activeTest.questions[activeTest.currentIndex].images} />
+ 
+                 {/* Multiple choice options */}
+                 {activeTest.questions[activeTest.currentIndex].options && (
+diff --git a/src/components/PdfImporter.tsx b/src/components/PdfImporter.tsx
+index 71f6d39..1b6d507 100644
+--- a/src/components/PdfImporter.tsx
++++ b/src/components/PdfImporter.tsx
+@@ -1,21 +1,78 @@
+ import React, { useState } from "react";
+-import { FileUp, Sparkles, Trash2, Download, Loader2, AlertTriangle, Plus } from "lucide-react";
++import { FileUp, Sparkles, Trash2, Download, Loader2, AlertTriangle, Plus, ImagePlus, X } from "lucide-react";
+ import type { Question } from "../data/questions";
+-import { extractPdfPages } from "../lib/pdfExtract";
+-import { dropRepeatedLines, parseQuestions, draftToQuestion, DraftQuestion } from "../lib/pdfParse";
++import { extractPdf } from "../lib/pdfExtract";
++import {
++  dropRepeatedLines,
++  dropFigureText,
++  parseQuestions,
++  attachFigures,
++  draftToQuestion,
++  DraftQuestion,
++} from "../lib/pdfParse";
+ import { SUBJECTS, TAXONOMY, UNCATEGORIZED } from "../lib/taxonomy";
+ 
+ interface PdfImporterProps {
+   imported: Question[]; // questions already saved in the bank
+-  onAdd: (questions: Question[]) => void;
+-  onClearAll: () => void;
++  onAdd: (questions: Question[]) => void | Promise<void>;
++  onClearAll: () => void | Promise<void>;
+ }
+ 
+-const BATCH_SIZE = 20;
++const BATCH_SIZE = 10; // questions per AI request
++const MAX_BATCH_CHARS = 2_500_000; // keep each request well under Vercel's 4.5 MB body limit
++
++type AiLabel = {
++  id: string;
++  subject: string;
++  topic: string;
++  difficulty: number;
++  type: DraftQuestion["type"];
++  marks: number;
++};
++
++/** Split drafts into AI requests: at most BATCH_SIZE questions and MAX_BATCH_CHARS of image data each. */
++function makeBatches(list: DraftQuestion[]): DraftQuestion[][] {
++  const batches: DraftQuestion[][] = [];
++  let cur: DraftQuestion[] = [];
++  let size = 0;
++  for (const d of list) {
++    const imgs = d.thumbs.slice(0, 2);
++    const n = imgs.reduce((a, t) => a + t.length, 0) + d.questionText.length;
++    if (cur.length > 0 && (cur.length >= BATCH_SIZE || size + n > MAX_BATCH_CHARS)) {
++      batches.push(cur);
++      cur = [];
++      size = 0;
++    }
++    cur.push(d);
++    size += n;
++  }
++  if (cur.length) batches.push(cur);
++  return batches;
++}
++
++/** Read an image file, downscale it and return it as a JPEG data URL (full size + small AI thumbnail). */
++async function imageFileToDataUrls(file: File): Promise<{ full: string; thumb: string }> {
++  const bmp = await createImageBitmap(file);
++  const render = (maxSide: number, quality: number) => {
++    const k = Math.min(1, maxSide / Math.max(bmp.width, bmp.height));
++    const c = document.createElement("canvas");
++    c.width = Math.max(1, Math.round(bmp.width * k));
++    c.height = Math.max(1, Math.round(bmp.height * k));
++    const ctx = c.getContext("2d")!;
++    ctx.fillStyle = "#fff";
++    ctx.fillRect(0, 0, c.width, c.height);
++    ctx.drawImage(bmp, 0, 0, c.width, c.height);
++    return c.toDataURL("image/jpeg", quality);
++  };
++  const out = { full: render(900, 0.88), thumb: render(560, 0.6) };
++  bmp.close?.();
++  return out;
++}
+ 
+ export const PdfImporter: React.FC<PdfImporterProps> = ({ imported, onAdd, onClearAll }) => {
+   const [drafts, setDrafts] = useState<DraftQuestion[]>([]);
+   const [yearInput, setYearInput] = useState("");
++  const [autoAi, setAutoAi] = useState(true);
+   const [busy, setBusy] = useState<null | "extract" | "categorize">(null);
+   const [progress, setProgress] = useState("");
+   const [message, setMessage] = useState<{ kind: "info" | "error"; text: string } | null>(null);
+@@ -23,6 +80,96 @@ export const PdfImporter: React.FC<PdfImporterProps> = ({ imported, onAdd, onCle
+   const update = (id: string, patch: Partial<DraftQuestion>) =>
+     setDrafts((prev) => prev.map((d) => (d.id === id ? { ...d, ...patch } : d)));
+ 
++  /* ---------------- AI labels: subject / topic / difficulty / type / marks ---------------- */
++  /** Returns a human-readable summary. Works on the list it is given, so it can run right after extraction. */
++  const runCategorize = async (todo: DraftQuestion[]): Promise<{ done: number; failed: number; error?: string }> => {
++    let done = 0;
++    let failed = 0;
++    let error: string | undefined;
++    const batches = makeBatches(todo);
++    let processed = 0;
++
++    for (const batch of batches) {
++      setProgress(`AI is labelling questions… ${processed} of ${todo.length}`);
++      try {
++        const res = await fetch("/api/categorize", {
++          method: "POST",
++          headers: { "Content-Type": "application/json" },
++          body: JSON.stringify({
++            questions: batch.map((d) => ({
++              id: d.id,
++              qNo: d.qNo,
++              marks: d.marks,
++              marksFromHeader: d.marksFromHeader,
++              type: d.type,
++              questionText: d.questionText,
++              options: d.options.map((o) => `(${o.label}) ${o.text}`),
++              images: d.thumbs.slice(0, 2),
++            })),
++          }),
++        });
++        const data = await res.json().catch(() => ({}));
++        if (!res.ok) {
++          const msg =
++            res.status === 404
++              ? "The /api/categorize route was not found. Run the app with `npm run dev` (it now serves /api) or `vercel dev`."
++              : data?.error || `Server returned ${res.status}`;
++          // A missing route / missing key will fail every batch the same way, so stop early.
++          if (res.status === 404 || res.status === 500) {
++            error = msg;
++            failed += todo.length - processed;
++            break;
++          }
++          throw new Error(msg);
++        }
++
++        const byId = new Map<string, AiLabel>((data.results as AiLabel[]).map((r) => [r.id, r]));
++        setDrafts((prev) =>
++          prev.map((d) => {
++            const r = byId.get(d.id);
++            return r
++              ? {
++                  ...d,
++                  subject: r.subject,
++                  topic: r.topic,
++                  difficulty: r.difficulty,
++                  type: r.type,
++                  marks: r.marks,
++                  categorized: true,
++                }
++              : d;
++          })
++        );
++        done += byId.size;
++        failed += (data.failed as string[]).length;
++      } catch (e: any) {
++        error = error ?? e?.message ?? "Categorization failed";
++        failed += batch.length;
++      }
++      processed += batch.length;
++    }
++    return { done, failed, error };
++  };
++
++  const categorizeAll = async () => {
++    const todo = drafts.filter((d) => !d.categorized);
++    if (todo.length === 0) return;
++    setBusy("categorize");
++    setMessage(null);
++    const r = await runCategorize(todo);
++    setBusy(null);
++    setProgress("");
++    setMessage(summary(r));
++  };
++
++  const summary = (r: { done: number; failed: number; error?: string }) =>
++    r.failed || r.error
++      ? ({
++          kind: "error",
++          text: `AI labelled ${r.done}. ${r.failed} could not be labelled${r.error ? ` (${r.error})` : ""}. Click "Categorize with AI" to retry them.`,
++        } as const)
++      : ({ kind: "info", text: `AI labelled ${r.done} questions (subject, topic, difficulty, type, marks). You can still change any label below.` } as const);
++
+   /* ---------------- 1. PDFs -> draft questions (all in the browser) ---------------- */
+   const handleFiles = async (files: FileList | null) => {
+     if (!files || files.length === 0) return;
+@@ -33,11 +180,11 @@ export const PdfImporter: React.FC<PdfImporterProps> = ({ imported, onAdd, onCle
+ 
+     for (const file of Array.from(files)) {
+       try {
+-        setProgress(`Reading ${file.name}…`);
+-        const pages = await extractPdfPages(file);
+-        const lines = dropRepeatedLines(pages);
++        setProgress(`Reading ${file.name} (text + figures)…`);
++        const { pages, figures } = await extractPdf(file);
++        const lines = dropFigureText(dropRepeatedLines(pages), figures);
+         const year = yearInput.trim() || file.name.match(/(?:19|20)\d{2}/)?.[0] || "Unknown";
+-        const parsed = parseQuestions(lines, { year, source: file.name });
++        const parsed = attachFigures(parseQuestions(lines, { year, source: file.name }), figures);
+         if (parsed.length === 0) problems.push(`${file.name}: no questions detected (scanned or image-only PDF?)`);
+         found.push(...parsed);
+       } catch (e: any) {
+@@ -50,74 +197,49 @@ export const PdfImporter: React.FC<PdfImporterProps> = ({ imported, onAdd, onCle
+       found.forEach((d) => map.set(d.id, d));
+       return Array.from(map.values());
+     });
++
++    const withFigures = found.filter((d) => d.images.length > 0).length;
++    const base = `Extracted ${found.length} questions${withFigures ? `, ${withFigures} with figures` : ""}.`;
++
++    if (autoAi && found.length > 0) {
++      setBusy("categorize");
++      const r = await runCategorize(found);
++      const s = summary(r);
++      setMessage({ kind: problems.length || s.kind === "error" ? "error" : "info", text: [base, ...problems, s.text].join(" • ") });
++    } else {
++      setMessage(
++        problems.length
++          ? { kind: "error", text: problems.join(" • ") }
++          : { kind: "info", text: `${base} Review them, then categorize.` }
++      );
++    }
+     setBusy(null);
+     setProgress("");
+-    setMessage(
+-      problems.length
+-        ? { kind: "error", text: problems.join(" • ") }
+-        : { kind: "info", text: `Extracted ${found.length} questions. Review them, then categorize.` }
+-    );
+   };
+ 
+-  /* ---------------- 2. Gemini labels only: subject / topic / difficulty ---------------- */
+-  const categorize = async () => {
+-    const todo = drafts.filter((d) => !d.categorized);
+-    if (todo.length === 0) return;
+-    setBusy("categorize");
+-    setMessage(null);
+-    let done = 0;
+-    let failedTotal = 0;
++  /* ---------------- Figures: remove a wrong crop / add one the detector missed ---------------- */
++  const removeImage = (id: string, idx: number) =>
++    setDrafts((prev) =>
++      prev.map((d) =>
++        d.id === id
++          ? { ...d, images: d.images.filter((_, i) => i !== idx), thumbs: d.thumbs.filter((_, i) => i !== idx) }
++          : d
++      )
++    );
+ 
++  const addImages = async (id: string, files: FileList | null) => {
++    if (!files || files.length === 0) return;
+     try {
+-      for (let i = 0; i < todo.length; i += BATCH_SIZE) {
+-        const batch = todo.slice(i, i + BATCH_SIZE);
+-        setProgress(`Categorizing ${Math.min(i + BATCH_SIZE, todo.length)} of ${todo.length}…`);
+-
+-        const res = await fetch("/api/categorize", {
+-          method: "POST",
+-          headers: { "Content-Type": "application/json" },
+-          body: JSON.stringify({
+-            questions: batch.map((d) => ({
+-              id: d.id,
+-              marks: d.marks,
+-              type: d.type,
+-              questionText: d.questionText,
+-              options: d.options.map((o) => `(${o.label}) ${o.text}`),
+-            })),
+-          }),
+-        });
+-
+-        const data = await res.json().catch(() => ({}));
+-        if (!res.ok) throw new Error(data?.error || `Server returned ${res.status}`);
+-
+-        const byId = new Map<string, { subject: string; topic: string; difficulty: number }>(
+-          (data.results as any[]).map((r) => [r.id, r])
+-        );
+-        setDrafts((prev) =>
+-          prev.map((d) => {
+-            const r = byId.get(d.id);
+-            return r
+-              ? { ...d, subject: r.subject, topic: r.topic, difficulty: r.difficulty, categorized: true }
+-              : d;
+-          })
+-        );
+-        done += byId.size;
+-        failedTotal += (data.failed as string[]).length;
+-      }
+-      setMessage({
+-        kind: failedTotal ? "error" : "info",
+-        text: failedTotal
+-          ? `Categorized ${done}. ${failedTotal} could not be labelled; click Categorize again to retry them.`
+-          : `Categorized ${done} questions. You can still change any label below.`,
+-      });
+-    } catch (e: any) {
+-      setMessage({
+-        kind: "error",
+-        text: `${e?.message || "Categorization failed"}. (Locally, the /api route needs "vercel dev" plus GEMINI_API_KEY.)`,
+-      });
+-    } finally {
+-      setBusy(null);
+-      setProgress("");
++      const made = await Promise.all(Array.from(files).map(imageFileToDataUrls));
++      setDrafts((prev) =>
++        prev.map((d) =>
++          d.id === id
++            ? { ...d, images: [...d.images, ...made.map((m) => m.full)], thumbs: [...d.thumbs, ...made.map((m) => m.thumb)] }
++            : d
++        )
++      );
++    } catch {
++      setMessage({ kind: "error", text: "That image could not be read." });
+     }
+   };
+ 
+@@ -154,8 +276,10 @@ export const PdfImporter: React.FC<PdfImporterProps> = ({ imported, onAdd, onCle
+           </div>
+           <h2 className="text-xl font-bold font-display text-neutral-900">Import questions from PDF</h2>
+           <p className="text-xs text-neutral-500 mt-1 leading-relaxed max-w-2xl">
+-            Questions are extracted from your PDFs in the browser, exactly as written. Gemini is only asked to label each
+-            one with a subject, topic and difficulty; it never sees a request to rewrite or solve anything.
++            Questions are extracted from your PDFs in the browser, exactly as written, and diagrams, graphs and tables
++            are cropped out as images. Right after import, Gemini labels each question with a subject, topic,
++            difficulty, type (MCQ/MSQ/NAT) and marks. It looks at the figures too, and is never asked to rewrite or
++            solve anything.
+           </p>
+         </div>
+ 
+@@ -187,6 +311,11 @@ export const PdfImporter: React.FC<PdfImporterProps> = ({ imported, onAdd, onCle
+           </label>
+         </div>
+ 
++        <label className="flex items-center gap-2 text-xs text-neutral-600 cursor-pointer select-none">
++          <input type="checkbox" checked={autoAi} onChange={(e) => setAutoAi(e.target.checked)} />
++          Auto-label with AI right after import
++        </label>
++
+         {progress && <div className="text-xs font-mono text-neutral-500">{progress}</div>}
+         {message && (
+           <div
+@@ -200,8 +329,9 @@ export const PdfImporter: React.FC<PdfImporterProps> = ({ imported, onAdd, onCle
+           </div>
+         )}
+         <p className="text-[11px] text-neutral-400 leading-relaxed">
+-          Works with text-based PDFs. Equations are extracted as plain text, and diagrams are not captured, so check
+-          maths-heavy questions in the review list. Scanned PDFs need OCR first.
++          Works with text-based PDFs. Equations are extracted as plain text, so check maths-heavy questions in the review
++          list. Figures are detected automatically; if one is missed or wrong, remove it or add an image on that
++          question. Scanned PDFs need OCR first.
+         </p>
+       </div>
+ 
+@@ -214,12 +344,12 @@ export const PdfImporter: React.FC<PdfImporterProps> = ({ imported, onAdd, onCle
+             </div>
+             <div className="flex flex-wrap gap-2">
+               <button
+-                onClick={categorize}
++                onClick={categorizeAll}
+                 disabled={busy !== null || uncategorizedCount === 0}
+                 className="flex items-center gap-2 bg-neutral-950 text-white text-xs font-medium py-2 px-4 rounded disabled:opacity-40 cursor-pointer"
+               >
+                 {busy === "categorize" ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
+-                Categorize with Gemini ({uncategorizedCount})
++                Categorize with AI ({uncategorizedCount})
+               </button>
+               <button
+                 onClick={addToBank}
+@@ -245,7 +375,15 @@ export const PdfImporter: React.FC<PdfImporterProps> = ({ imported, onAdd, onCle
+                   <span className="font-bold text-neutral-800">
+                     {d.year} • {d.qNo}
+                   </span>
+-                  <span className="bg-neutral-100 px-1.5 py-0.5 rounded">{d.type}</span>
++                  <select
++                    value={d.type}
++                    onChange={(e) => update(d.id, { type: e.target.value as DraftQuestion["type"] })}
++                    className="border border-neutral-200 rounded px-1 py-0.5 bg-neutral-100"
++                  >
++                    <option value="MCQ">MCQ</option>
++                    <option value="MSQ">MSQ</option>
++                    <option value="NAT">NAT</option>
++                  </select>
+                   <select
+                     value={d.marks}
+                     onChange={(e) => update(d.id, { marks: Number(e.target.value) })}
+@@ -287,6 +425,35 @@ export const PdfImporter: React.FC<PdfImporterProps> = ({ imported, onAdd, onCle
+                 </ul>
+               )}
+ 
++              <div className="flex flex-wrap items-start gap-2">
++                {d.images.map((src, i) => (
++                  <div key={i} className="relative border border-neutral-200 rounded p-1 bg-neutral-50">
++                    <img src={src} alt={`Figure ${i + 1}`} className="max-h-40 max-w-full" />
++                    <button
++                      onClick={() => removeImage(d.id, i)}
++                      className="absolute top-1 right-1 bg-white border border-neutral-300 rounded-full p-0.5 text-neutral-500 hover:text-red-600 cursor-pointer"
++                      title="Remove this image"
++                    >
++                      <X className="w-3 h-3" />
++                    </button>
++                  </div>
++                ))}
++                <label className="flex items-center gap-1.5 text-[11px] font-mono text-neutral-500 hover:text-neutral-900 border border-dashed border-neutral-300 rounded px-2 py-1.5 cursor-pointer">
++                  <ImagePlus className="w-3.5 h-3.5" />
++                  Add image
++                  <input
++                    type="file"
++                    accept="image/*"
++                    multiple
++                    className="hidden"
++                    onChange={(e) => {
++                      addImages(d.id, e.target.files);
++                      e.target.value = "";
++                    }}
++                  />
++                </label>
++              </div>
++
+               <div className="grid grid-cols-1 md:grid-cols-4 gap-2 text-xs">
+                 <select
+                   value={d.subject}
+diff --git a/src/components/QuestionImages.tsx b/src/components/QuestionImages.tsx
+new file mode 100644
+index 0000000..d50c0df
+--- /dev/null
++++ b/src/components/QuestionImages.tsx
+@@ -0,0 +1,19 @@
++import React from "react";
++
++/** Figures cropped from an imported PDF. Renders nothing for questions without images. */
++export const QuestionImages: React.FC<{ images?: string[] }> = ({ images }) => {
++  if (!images || images.length === 0) return null;
++  return (
++    <div className="print-diagram print-avoid-break my-3 space-y-2">
++      {images.map((src, i) => (
++        <img
++          key={i}
++          src={src}
++          alt={`Figure ${i + 1} for this question`}
++          className="max-w-full h-auto border border-neutral-100 rounded bg-white"
++          loading="lazy"
++        />
++      ))}
++    </div>
++  );
++};
+diff --git a/src/data/questions.ts b/src/data/questions.ts
+index 8b8ada6..45afaca 100644
+--- a/src/data/questions.ts
++++ b/src/data/questions.ts
+@@ -17,6 +17,7 @@ export interface Question {
+   }[];
+   correctAnswer: string; // e.g. "C" or numerical value
+   solutionDerivation: string; // LaTeX formatted derivation
++  images?: string[]; // figures cropped from an imported PDF (data URLs)
+   diagramType?: "venn" | "normal_dist" | "vector_projection" | "optimization_curve" | "bst" | "er_diagram" | "svm_margin" | "alpha_beta";
+ }
+ 
+diff --git a/src/lib/importedStore.ts b/src/lib/importedStore.ts
+index 4b766bb..7ca6dfd 100644
+--- a/src/lib/importedStore.ts
++++ b/src/lib/importedStore.ts
+@@ -1,10 +1,34 @@
+ import type { Question } from "../data/questions";
+ 
+-const KEY = "gate-da:imported-pyq:v1";
++// Imported questions can now carry cropped figures (images), which blow past localStorage's ~5 MB limit.
++// They live in IndexedDB instead. Old data saved under the localStorage key is migrated automatically.
+ 
+-export function loadImported(): Question[] {
++const LEGACY_KEY = "gate-da:imported-pyq:v1";
++const DB_NAME = "gate-da";
++const STORE = "imported-pyq";
++
++function openDb(): Promise<IDBDatabase> {
++  return new Promise((resolve, reject) => {
++    const req = indexedDB.open(DB_NAME, 1);
++    req.onupgradeneeded = () => {
++      if (!req.result.objectStoreNames.contains(STORE)) req.result.createObjectStore(STORE, { keyPath: "id" });
++    };
++    req.onsuccess = () => resolve(req.result);
++    req.onerror = () => reject(req.error);
++  });
++}
++
++function done(tx: IDBTransaction): Promise<void> {
++  return new Promise((resolve, reject) => {
++    tx.oncomplete = () => resolve();
++    tx.onerror = () => reject(tx.error);
++    tx.onabort = () => reject(tx.error);
++  });
++}
++
++function readLegacy(): Question[] {
+   try {
+-    const raw = localStorage.getItem(KEY);
++    const raw = localStorage.getItem(LEGACY_KEY);
+     const parsed = raw ? JSON.parse(raw) : [];
+     return Array.isArray(parsed) ? parsed : [];
+   } catch {
+@@ -12,10 +36,43 @@ export function loadImported(): Question[] {
+   }
+ }
+ 
+-/** Returns false if the browser refused to store it (quota full / private mode). */
+-export function saveImported(questions: Question[]): boolean {
++export async function loadImported(): Promise<Question[]> {
++  try {
++    const db = await openDb();
++    const tx = db.transaction(STORE, "readonly");
++    const all = await new Promise<Question[]>((resolve, reject) => {
++      const req = tx.objectStore(STORE).getAll();
++      req.onsuccess = () => resolve(req.result as Question[]);
++      req.onerror = () => reject(req.error);
++    });
++    db.close();
++
++    const legacy = readLegacy();
++    if (legacy.length > 0) {
++      const merged = mergeById(legacy, all);
++      if (await saveImported(merged)) {
++        try {
++          localStorage.removeItem(LEGACY_KEY);
++        } catch {}
++      }
++      return merged;
++    }
++    return all;
++  } catch {
++    return readLegacy(); // IndexedDB unavailable (private mode etc.)
++  }
++}
++
++/** Replaces the stored set with `questions`. Returns false if the browser refused. */
++export async function saveImported(questions: Question[]): Promise<boolean> {
+   try {
+-    localStorage.setItem(KEY, JSON.stringify(questions));
++    const db = await openDb();
++    const tx = db.transaction(STORE, "readwrite");
++    const store = tx.objectStore(STORE);
++    store.clear();
++    questions.forEach((q) => store.put(q));
++    await done(tx);
++    db.close();
+     return true;
+   } catch {
+     return false;
+diff --git a/src/lib/pdfExtract.ts b/src/lib/pdfExtract.ts
+index 549f681..51deea9 100644
+--- a/src/lib/pdfExtract.ts
++++ b/src/lib/pdfExtract.ts
+@@ -1,13 +1,28 @@
+ /// <reference types="vite/client" />
+ import * as pdfjs from "pdfjs-dist";
+ import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
+-import { pagesFromDoc } from "./pdfParse";
++import { pagesFromDoc, dropRepeatedFigures, type Figure, type PdfPageData } from "./pdfParse";
++import { detectFigures } from "./pdfFigures";
+ 
+ pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
+ 
+-/** Read a PDF in the browser and return its text as lines, one array per page. */
+-export async function extractPdfPages(file: File): Promise<string[][]> {
++export interface ExtractedPdf {
++  pages: PdfPageData[];
++  figures: Figure[];
++}
++
++/** Read a PDF in the browser: text lines per page, plus cropped images of any figures. */
++export async function extractPdf(file: File): Promise<ExtractedPdf> {
+   const data = new Uint8Array(await file.arrayBuffer());
+   const doc = await pdfjs.getDocument({ data }).promise;
+-  return pagesFromDoc(doc);
++  const pages = await pagesFromDoc(doc);
++
++  let figures: Figure[] = [];
++  try {
++    figures = dropRepeatedFigures(await detectFigures(doc, pages), pages);
++  } catch (e) {
++    // Figure capture is best-effort: never lose the text because a page failed to render.
++    console.warn("Figure detection failed:", e);
++  }
++  return { pages, figures };
+ }
+diff --git a/src/lib/pdfFigures.ts b/src/lib/pdfFigures.ts
+new file mode 100644
+index 0000000..0af9c90
+--- /dev/null
++++ b/src/lib/pdfFigures.ts
+@@ -0,0 +1,169 @@
++import type { Figure, PdfPageData } from "./pdfParse";
++
++/**
++ * Finds diagrams, graphs, tables and pictures on each PDF page and crops them out as images.
++ *
++ * How: render the page, paint every known text box white, and look at what ink is left. Real figures leave
++ * a tall block of ink; text, fraction bars and underlines leave only thin slivers. Each block is cropped
++ * (together with the short labels around it, like axis ticks) and handed back with its position, so the
++ * parser can attach it to the right question.
++ */
++
++const SCALE = 2; // render scale: 2x keeps thin lines readable
++const INK_LUMA = 225; // pixel darker than this counts as ink
++const MIN_ROW_INK = 3; // a row needs this many ink pixels (outside text) to count
++const MAX_GAP = 14; // rows of whitespace allowed inside one figure
++const MIN_HEIGHT = 26; // px at SCALE (13pt); shorter ink is a rule/bar, not a figure
++const MIN_WIDTH = 40;
++const MIN_INK_TOTAL = 150;
++const PAGE_MARGIN = 0.05; // ignore page borders and header/footer strips
++const MAX_PAGE_SHARE = 0.65; // bigger than this = scanned page or background, not a figure
++const MAX_STORED_WIDTH = 900;
++const MAX_THUMB_SIDE = 560;
++
++function makeCanvas(w: number, h: number) {
++  const c = document.createElement("canvas");
++  c.width = Math.max(1, Math.round(w));
++  c.height = Math.max(1, Math.round(h));
++  return c;
++}
++
++function crop(src: HTMLCanvasElement, x: number, y: number, w: number, h: number, maxSide: number, quality: number, maxWidth = Infinity) {
++  const k = Math.min(1, maxSide / Math.max(w, h), maxWidth / w);
++  const out = makeCanvas(w * k, h * k);
++  const ctx = out.getContext("2d")!;
++  ctx.fillStyle = "#fff";
++  ctx.fillRect(0, 0, out.width, out.height);
++  ctx.drawImage(src, x, y, w, h, 0, 0, out.width, out.height);
++  const url = out.toDataURL("image/jpeg", quality);
++  out.width = 0; // release memory
++  return url;
++}
++
++export async function detectFigures(doc: any, pages: PdfPageData[]): Promise<Figure[]> {
++  const figures: Figure[] = [];
++
++  for (const info of pages) {
++    // Almost no text = probably a scan; the whole page would look like one big "figure".
++    if (info.boxes.length < 5) continue;
++
++    const page = await doc.getPage(info.page);
++    const viewport = page.getViewport({ scale: SCALE });
++    const W = Math.round(viewport.width);
++    const H = Math.round(viewport.height);
++
++    const canvas = makeCanvas(W, H);
++    const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
++    ctx.fillStyle = "#fff";
++    ctx.fillRect(0, 0, W, H);
++    await page.render({ canvasContext: ctx, viewport }).promise;
++
++    // Text boxes in pixel space
++    const textPx = info.boxes.map((b) => {
++      const [x1, y1] = viewport.convertToViewportPoint(b.x, b.y - b.h * 0.3);
++      const [x2, y2] = viewport.convertToViewportPoint(b.x + b.w, b.y + b.h * 1.0);
++      return { x: Math.min(x1, x2) - 2, y: Math.min(y1, y2) - 2, w: Math.abs(x2 - x1) + 4, h: Math.abs(y2 - y1) + 4 };
++    });
++
++    // Copy of the page with all text blanked out
++    const mask = makeCanvas(W, H);
++    const mctx = mask.getContext("2d", { willReadFrequently: true })!;
++    mctx.drawImage(canvas, 0, 0);
++    mctx.fillStyle = "#fff";
++    for (const t of textPx) mctx.fillRect(t.x, t.y, t.w, t.h);
++    const { data } = mctx.getImageData(0, 0, W, H);
++    mask.width = 0;
++
++    const mx = Math.round(W * PAGE_MARGIN);
++    const my = Math.round(H * PAGE_MARGIN);
++
++    // Ink per row
++    const rowInk = new Uint32Array(H);
++    for (let y = my; y < H - my; y++) {
++      let n = 0;
++      for (let x = mx; x < W - mx; x++) {
++        const i = (y * W + x) * 4;
++        // luma, cheap integer approximation
++        if ((data[i] * 3 + data[i + 1] * 4 + data[i + 2]) >> 3 < INK_LUMA) n++;
++      }
++      rowInk[y] = n;
++    }
++
++    // Group inky rows into runs, bridging small gaps
++    const runs: { y0: number; y1: number }[] = [];
++    let cur: { y0: number; y1: number } | null = null;
++    for (let y = my; y < H - my; y++) {
++      if (rowInk[y] >= MIN_ROW_INK) {
++        if (cur && y - cur.y1 <= MAX_GAP) cur.y1 = y;
++        else {
++          if (cur) runs.push(cur);
++          cur = { y0: y, y1: y };
++        }
++      }
++    }
++    if (cur) runs.push(cur);
++
++    for (const run of runs) {
++      const height = run.y1 - run.y0 + 1;
++      if (height < MIN_HEIGHT) continue;
++
++      // Horizontal extent + total ink inside the run
++      let left = W;
++      let right = 0;
++      let total = 0;
++      for (let y = run.y0; y <= run.y1; y++) {
++        for (let x = mx; x < W - mx; x++) {
++          const i = (y * W + x) * 4;
++          if ((data[i] * 3 + data[i + 1] * 4 + data[i + 2]) >> 3 < INK_LUMA) {
++            total++;
++            if (x < left) left = x;
++            if (x > right) right = x;
++          }
++        }
++      }
++      let width = right - left + 1;
++      if (width < MIN_WIDTH || total < MIN_INK_TOTAL) continue;
++      if ((width * height) / (W * H) > MAX_PAGE_SHARE) continue;
++
++      // Pull in the short text labels that sit on/around the drawing (axis ticks, node names, option letters)
++      let bx0 = left;
++      let bx1 = right;
++      let by0 = run.y0;
++      let by1 = run.y1;
++      const M = 8;
++      for (const t of textPx) {
++        if (t.w > W * 0.25) continue; // a full text line is body text, not a label
++        const overlaps = t.x + t.w >= left - M && t.x <= right + M && t.y + t.h >= run.y0 - M && t.y <= run.y1 + M;
++        if (!overlaps) continue;
++        bx0 = Math.min(bx0, t.x);
++        bx1 = Math.max(bx1, t.x + t.w);
++        by0 = Math.min(by0, t.y);
++        by1 = Math.max(by1, t.y + t.h);
++      }
++
++      const PAD = 6;
++      const cx = Math.max(0, Math.floor(bx0 - PAD));
++      const cy = Math.max(0, Math.floor(by0 - PAD));
++      const cw = Math.min(W - cx, Math.ceil(bx1 - bx0 + PAD * 2));
++      const ch = Math.min(H - cy, Math.ceil(by1 - by0 + PAD * 2));
++
++      const [pl, pt] = viewport.convertToPdfPoint(cx, cy);
++      const [pr, pb] = viewport.convertToPdfPoint(cx + cw, cy + ch);
++
++      figures.push({
++        page: info.page,
++        left: Math.min(pl, pr),
++        right: Math.max(pl, pr),
++        top: Math.max(pt, pb),
++        bottom: Math.min(pt, pb),
++        dataUrl: crop(canvas, cx, cy, cw, ch, Infinity, 0.88, MAX_STORED_WIDTH),
++        thumbUrl: crop(canvas, cx, cy, cw, ch, MAX_THUMB_SIDE, 0.6),
++      });
++    }
++
++    canvas.width = 0;
++    page.cleanup?.();
++  }
++
++  return figures;
++}
+diff --git a/src/lib/pdfParse.ts b/src/lib/pdfParse.ts
+index 076ee22..e7a77b6 100644
+--- a/src/lib/pdfParse.ts
++++ b/src/lib/pdfParse.ts
+@@ -1,6 +1,47 @@
+ import type { Question } from "../data/questions";
+ import { UNCATEGORIZED } from "./taxonomy";
+ 
++/* ------------------------------------------------------------------ */
++/* Types                                                               */
++/* ------------------------------------------------------------------ */
++
++/** One line of text on a PDF page. `y` is the baseline in PDF units (origin bottom-left). */
++export interface PdfLine {
++  text: string;
++  page: number; // 1-based
++  y: number;
++  h: number; // font height
++  x0: number;
++  x1: number;
++}
++
++/** A text run's bounding box in PDF units (used to tell text apart from drawings). */
++export interface TextBox {
++  x: number;
++  y: number; // baseline
++  w: number;
++  h: number;
++}
++
++export interface PdfPageData {
++  page: number; // 1-based
++  width: number;
++  height: number;
++  lines: PdfLine[];
++  boxes: TextBox[];
++}
++
++/** A diagram / graph / table / picture found on a page. Coordinates are PDF units. */
++export interface Figure {
++  page: number;
++  left: number;
++  right: number;
++  top: number; // larger y
++  bottom: number; // smaller y
++  dataUrl: string; // full-quality crop, stored with the question
++  thumbUrl: string; // small crop, sent to the AI so it can "see" the figure
++}
++
+ export interface DraftQuestion {
+   id: string;
+   year: string;
+@@ -13,9 +54,13 @@ export interface DraftQuestion {
+   subject: string;
+   topic: string;
+   difficulty: number;
+-  categorized: boolean; // true once Gemini (or the user) has set subject/topic/difficulty
++  categorized: boolean; // true once the AI (or the user) has set the labels
+   needsReview: boolean; // extraction looked shaky
+   source: string; // original file name
++  images: string[]; // figures cropped from the PDF (data URLs)
++  thumbs: string[]; // small versions of `images`, only used for the AI call
++  marksFromHeader: boolean; // marks came from a "carry N marks each" header (not a guess)
++  anchor: { page: number; y: number }; // where the question starts in the PDF
+ }
+ 
+ /* ------------------------------------------------------------------ */
+@@ -23,11 +68,12 @@ export interface DraftQuestion {
+ /* ------------------------------------------------------------------ */
+ 
+ /** `doc` is a pdf.js PDFDocumentProxy (duck-typed so this file stays dependency-free). */
+-export async function pagesFromDoc(doc: any): Promise<string[][]> {
+-  const pages: string[][] = [];
++export async function pagesFromDoc(doc: any): Promise<PdfPageData[]> {
++  const pages: PdfPageData[] = [];
+ 
+   for (let p = 1; p <= doc.numPages; p++) {
+     const page = await doc.getPage(p);
++    const vp = page.getViewport({ scale: 1 });
+     const content = await page.getTextContent();
+ 
+     const items = (content.items as any[])
+@@ -37,32 +83,47 @@ export async function pagesFromDoc(doc: any): Promise<string[][]> {
+         x: i.transform[4] as number,
+         y: i.transform[5] as number,
+         w: (i.width ?? 0) as number,
++        h: Math.abs((i.height as number) || (i.transform[3] as number) || 10),
+       }));
+ 
+     // Top-to-bottom, then group items whose baselines are within 3pt into one row.
+-    items.sort((a, b) => b.y - a.y);
++    const sorted = [...items].sort((a, b) => b.y - a.y);
+     const rows: (typeof items)[] = [];
+-    for (const it of items) {
++    for (const it of sorted) {
+       const row = rows[rows.length - 1];
+       if (row && Math.abs(row[0].y - it.y) <= 3) row.push(it);
+       else rows.push([it]);
+     }
+ 
+-    pages.push(
+-      rows
+-        .map((row) => {
+-          row.sort((a, b) => a.x - b.x);
+-          let line = "";
+-          let prevEnd = -Infinity;
+-          for (const it of row) {
+-            if (line && it.x - prevEnd > 1) line += " ";
+-            line += it.str;
+-            prevEnd = it.x + it.w;
+-          }
+-          return line.replace(/\s+/g, " ").trim();
+-        })
+-        .filter(Boolean)
+-    );
++    const lines: PdfLine[] = [];
++    for (const row of rows) {
++      row.sort((a, b) => a.x - b.x);
++      let text = "";
++      let prevEnd = -Infinity;
++      for (const it of row) {
++        if (text && it.x - prevEnd > 1) text += " ";
++        text += it.str;
++        prevEnd = it.x + it.w;
++      }
++      text = text.replace(/\s+/g, " ").trim();
++      if (!text) continue;
++      lines.push({
++        text,
++        page: p,
++        y: row[0].y,
++        h: Math.max(...row.map((r) => r.h)),
++        x0: row[0].x,
++        x1: Math.max(...row.map((r) => r.x + r.w)),
++      });
++    }
++
++    pages.push({
++      page: p,
++      width: vp.width,
++      height: vp.height,
++      lines,
++      boxes: items.map((i) => ({ x: i.x, y: i.y, w: i.w, h: i.h })),
++    });
+   }
+   return pages;
+ }
+@@ -74,21 +135,53 @@ export async function pagesFromDoc(doc: any): Promise<string[][]> {
+ const MARKS_RE = /carry\s+(one|two|1|2)\s+marks?\s+each/i;
+ const Q_START = /^Q\.?\s*(\d{1,3})\s*[.):\-–]?\s*(.*)$/i;
+ const NUM_START = /^(\d{1,3})\s*[.)]\s+(.*)$/;
++const OPTION_LABEL = /^\(?[A-D]\)/;
+ 
+ /** Drop headers/footers/page numbers: lines that repeat (digits ignored) on most pages. */
+-export function dropRepeatedLines(pages: string[][]): string[] {
++export function dropRepeatedLines(pages: PdfPageData[]): PdfLine[] {
+   const norm = (s: string) => s.replace(/\d+/g, "#").toLowerCase();
+   const counts = new Map<string, number>();
+-  pages.forEach((pg) => new Set(pg.map(norm)).forEach((k) => counts.set(k, (counts.get(k) ?? 0) + 1)));
++  pages.forEach((pg) => new Set(pg.lines.map((l) => norm(l.text))).forEach((k) => counts.set(k, (counts.get(k) ?? 0) + 1)));
+ 
+   const threshold = Math.max(3, Math.ceil(pages.length * 0.6));
+-  const isRepeated = (l: string) =>
++  const isRepeated = (l: PdfLine) =>
+     pages.length >= 3 &&
+-    (counts.get(norm(l)) ?? 0) >= threshold &&
+-    !/^\(?[A-D]\)/.test(l) &&
+-    !Q_START.test(l);
++    (counts.get(norm(l.text)) ?? 0) >= threshold &&
++    !OPTION_LABEL.test(l.text) &&
++    !Q_START.test(l.text);
+ 
+-  return pages.flat().filter((l) => !isRepeated(l));
++  return pages.flatMap((p) => p.lines).filter((l) => !isRepeated(l));
++}
++
++/**
++ * Remove text that is part of a figure (axis labels, node names, table cells...). The figure is kept as an
++ * image instead, so that text would only pollute the question. Option labels "(A)".."(D)" are kept so
++ * MCQ/MSQ detection still works when the options themselves are pictures.
++ */
++export function dropFigureText(lines: PdfLine[], figures: Figure[]): PdfLine[] {
++  if (figures.length === 0) return lines;
++  return lines.filter((l) => {
++    if (OPTION_LABEL.test(l.text) || Q_START.test(l.text)) return true;
++    const cy = l.y + l.h * 0.3;
++    return !figures.some(
++      (f) => f.page === l.page && cy <= f.top && cy >= f.bottom && l.x1 >= f.left && l.x0 <= f.right
++    );
++  });
++}
++
++/** A header/logo repeats on most pages at the same spot; that is not a question figure. */
++export function dropRepeatedFigures(figures: Figure[], pages: PdfPageData[]): Figure[] {
++  if (pages.length < 3) return figures;
++  const key = (f: Figure) => {
++    const p = pages.find((x) => x.page === f.page)!;
++    return [f.left / p.width, f.right / p.width, f.top / p.height, f.bottom / p.height]
++      .map((v) => Math.round(v * 20))
++      .join(",");
++  };
++  const counts = new Map<string, number>();
++  figures.forEach((f) => counts.set(key(f), (counts.get(key(f)) ?? 0) + 1));
++  const threshold = Math.max(3, Math.ceil(pages.length * 0.5));
++  return figures.filter((f) => (counts.get(key(f)) ?? 0) < threshold);
+ }
+ 
+ function splitOptions(body: string): { stem: string; options: { label: string; text: string }[] } {
+@@ -119,30 +212,44 @@ const slug = (s: string) =>
+     .slice(0, 24);
+ 
+ export function parseQuestions(
+-  lines: string[],
++  lines: PdfLine[],
+   opts: { year: string; source: string }
+ ): DraftQuestion[] {
+-  const useQ = lines.some((l) => !MARKS_RE.test(l) && Q_START.test(l));
++  const useQ = lines.some((l) => !MARKS_RE.test(l.text) && Q_START.test(l.text));
+   const startRe = useQ ? Q_START : NUM_START;
+ 
+   let marks = 1;
++  let marksFromHeader = false;
+   let last = 0;
+-  const blocks: { n: number; marks: number; text: string[] }[] = [];
++  const blocks: {
++    n: number;
++    marks: number;
++    marksFromHeader: boolean;
++    anchor: { page: number; y: number };
++    text: string[];
++  }[] = [];
+ 
+   for (const line of lines) {
+-    const m = MARKS_RE.exec(line);
++    const m = MARKS_RE.exec(line.text);
+     if (m) {
+       marks = /two|2/i.test(m[1]) ? 2 : 1;
++      marksFromHeader = true;
+       continue; // e.g. "Q.1 – Q.5 carry one mark each" is a section header, not a question
+     }
+-    const s = startRe.exec(line);
++    const s = startRe.exec(line.text);
+     // Numbers must be sequential, so "2. something" inside a question body is not a new question.
+     if (s && Number(s[1]) === last + 1) {
+       last = Number(s[1]);
+-      blocks.push({ n: last, marks, text: s[2] ? [s[2]] : [] });
++      blocks.push({
++        n: last,
++        marks,
++        marksFromHeader,
++        anchor: { page: line.page, y: line.y },
++        text: s[2] ? [s[2]] : [],
++      });
+       continue;
+     }
+-    if (blocks.length) blocks[blocks.length - 1].text.push(line);
++    if (blocks.length) blocks[blocks.length - 1].text.push(line.text);
+   }
+ 
+   return blocks.map((b) => {
+@@ -153,12 +260,13 @@ export function parseQuestions(
+       .trim();
+     const { stem, options } = splitOptions(body);
+ 
++    // "one or more" and "is/are" both signal a multiple-select question in GATE papers.
+     const type: DraftQuestion["type"] =
+-      options.length >= 2 ? (/one or more/i.test(stem) ? "MSQ" : "MCQ") : "NAT";
++      options.length >= 2 ? (/one or more|\bis\s*\/\s*are\b|\bare\s*\/\s*is\b/i.test(stem) ? "MSQ" : "MCQ") : "NAT";
+ 
+     const needsReview =
+       stem.length < 20 ||
+-      /[\uFFFD\uE000-\uF8FF]/.test(body) ||
++      /[�-]/.test(body) ||
+       (type !== "NAT" && options.length < 4);
+ 
+     return {
+@@ -176,6 +284,36 @@ export function parseQuestions(
+       categorized: false,
+       needsReview,
+       source: opts.source,
++      images: [],
++      thumbs: [],
++      marksFromHeader: b.marksFromHeader,
++      anchor: b.anchor,
++    };
++  });
++}
++
++/**
++ * Give every figure to the question it belongs to: the last question that starts above it in reading order
++ * (so a figure at the top of the next page still goes to the question that continues from the previous page).
++ */
++export function attachFigures(drafts: DraftQuestion[], figures: Figure[]): DraftQuestion[] {
++  if (figures.length === 0) return drafts;
++  const ordered = [...figures].sort((a, b) => a.page - b.page || b.top - a.top);
++
++  return drafts.map((d, i) => {
++    const next = drafts[i + 1];
++    const mine = ordered.filter((f) => {
++      const cy = (f.top + f.bottom) / 2;
++      const afterStart = f.page > d.anchor.page || (f.page === d.anchor.page && cy < d.anchor.y);
++      const beforeNext = !next || f.page < next.anchor.page || (f.page === next.anchor.page && cy >= next.anchor.y);
++      return afterStart && beforeNext;
++    });
++    if (mine.length === 0) return d;
++    return {
++      ...d,
++      images: mine.map((f) => f.dataUrl),
++      thumbs: mine.map((f) => f.thumbUrl),
++      needsReview: true, // a human should glance at the crop
+     };
+   });
+ }
+@@ -199,5 +337,6 @@ export function draftToQuestion(d: DraftQuestion): Question {
+     options: d.options.length ? d.options : undefined,
+     correctAnswer: d.correctAnswer.trim(),
+     solutionDerivation: "Official solution is not included for this imported previous-year question.",
++    images: d.images.length ? d.images : undefined,
+   };
+ }
+diff --git a/src/lib/taxonomy.ts b/src/lib/taxonomy.ts
+index aeee9f8..e965460 100644
+--- a/src/lib/taxonomy.ts
++++ b/src/lib/taxonomy.ts
+@@ -77,6 +77,16 @@ export const TAXONOMY: Record<string, string[]> = {
+     "Reasoning Under Uncertainty",
+     "Other",
+   ],
++  "Volume IX — Outside GATE DA Syllabus": [
++    "Theory of Computation",
++    "Operating Systems",
++    "Computer Networks",
++    "Compiler Design",
++    "Computer Organization & Architecture",
++    "Digital Logic",
++    "Discrete Mathematics",
++    "Other",
++  ],
+ };
+ 
+ export const SUBJECTS = Object.keys(TAXONOMY);
+diff --git a/vite.config.ts b/vite.config.ts
+index fc23e76..5f70996 100644
+--- a/vite.config.ts
++++ b/vite.config.ts
+@@ -1,11 +1,74 @@
+ import tailwindcss from '@tailwindcss/vite';
+ import react from '@vitejs/plugin-react';
+ import path from 'path';
+-import {defineConfig} from 'vite';
++import fs from 'fs';
++import {defineConfig, loadEnv, type Plugin} from 'vite';
+ 
+-export default defineConfig(() => {
++/**
++ * Serves the files in /api during `npm run dev`, so AI categorization works without `vercel dev`.
++ * Reads GEMINI_API_KEY from .env / .env.local. (In production Vercel serves /api itself.)
++ */
++function devApiRoutes(root: string): Plugin {
+   return {
+-    plugins: [react(), tailwindcss()],
++    name: 'dev-api-routes',
++    apply: 'serve',
++    configureServer(server) {
++      server.middlewares.use(async (req, res, next) => {
++        const m = /^\/api\/([A-Za-z0-9_-]+)(?:\?.*)?$/.exec(req.url ?? '');
++        const file = m ? path.join(root, 'api', `${m[1]}.ts`) : '';
++        if (!m || !fs.existsSync(file)) return next();
++
++        try {
++          // Chunks -> JSON body (capped at 6 MB)
++          const chunks: Buffer[] = [];
++          let size = 0;
++          for await (const c of req) {
++            size += (c as Buffer).length;
++            if (size > 6_000_000) {
++              res.statusCode = 413;
++              res.setHeader('Content-Type', 'application/json');
++              return res.end(JSON.stringify({ error: 'Request body too large.' }));
++            }
++            chunks.push(c as Buffer);
++          }
++          const raw = Buffer.concat(chunks).toString('utf8');
++          (req as any).body = raw ? JSON.parse(raw) : {};
++
++          // Minimal Vercel-style response helpers
++          (res as any).status = (code: number) => {
++            res.statusCode = code;
++            return res;
++          };
++          (res as any).json = (obj: unknown) => {
++            res.setHeader('Content-Type', 'application/json');
++            res.end(JSON.stringify(obj));
++            return res;
++          };
++
++          const mod = await server.ssrLoadModule(`/api/${m[1]}.ts`);
++          await mod.default(req, res);
++        } catch (e: any) {
++          console.error('[dev api]', e?.message);
++          if (!res.headersSent) {
++            res.statusCode = 500;
++            res.setHeader('Content-Type', 'application/json');
++          }
++          res.end(JSON.stringify({ error: 'API route crashed. See the terminal.' }));
++        }
++      });
++    },
++  };
++}
++
++export default defineConfig(({mode}) => {
++  // Make GEMINI_API_KEY (and friends) from .env / .env.local visible to the dev /api routes.
++  const env = loadEnv(mode, process.cwd(), '');
++  for (const k of ['GEMINI_API_KEY', 'GEMINI_MODEL']) {
++    if (env[k] && !process.env[k]) process.env[k] = env[k];
++  }
++
++  return {
++    plugins: [react(), tailwindcss(), devApiRoutes(process.cwd())],
+     resolve: {
+       alias: {
+         '@': path.resolve(__dirname, '.'),

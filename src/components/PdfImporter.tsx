@@ -1,27 +1,174 @@
 import React, { useState } from "react";
-import { FileUp, Sparkles, Trash2, Download, Loader2, AlertTriangle, Plus } from "lucide-react";
+import { FileUp, Sparkles, Trash2, Download, Loader2, AlertTriangle, Plus, ImagePlus, X } from "lucide-react";
 import type { Question } from "../data/questions";
-import { extractPdfPages } from "../lib/pdfExtract";
-import { dropRepeatedLines, parseQuestions, draftToQuestion, DraftQuestion } from "../lib/pdfParse";
+import { extractPdf } from "../lib/pdfExtract";
+import {
+  dropRepeatedLines,
+  dropFigureText,
+  parseQuestions,
+  attachFigures,
+  draftToQuestion,
+  DraftQuestion,
+} from "../lib/pdfParse";
 import { SUBJECTS, TAXONOMY, UNCATEGORIZED } from "../lib/taxonomy";
 
 interface PdfImporterProps {
   imported: Question[]; // questions already saved in the bank
-  onAdd: (questions: Question[]) => void;
-  onClearAll: () => void;
+  onAdd: (questions: Question[]) => void | Promise<void>;
+  onClearAll: () => void | Promise<void>;
 }
 
-const BATCH_SIZE = 20;
+const BATCH_SIZE = 10; // questions per AI request
+const MAX_BATCH_CHARS = 2_500_000; // keep each request well under Vercel's 4.5 MB body limit
+
+type AiLabel = {
+  id: string;
+  subject: string;
+  topic: string;
+  difficulty: number;
+  type: DraftQuestion["type"];
+  marks: number;
+};
+
+/** Split drafts into AI requests: at most BATCH_SIZE questions and MAX_BATCH_CHARS of image data each. */
+function makeBatches(list: DraftQuestion[]): DraftQuestion[][] {
+  const batches: DraftQuestion[][] = [];
+  let cur: DraftQuestion[] = [];
+  let size = 0;
+  for (const d of list) {
+    const imgs = d.thumbs.slice(0, 2);
+    const n = imgs.reduce((a, t) => a + t.length, 0) + d.questionText.length;
+    if (cur.length > 0 && (cur.length >= BATCH_SIZE || size + n > MAX_BATCH_CHARS)) {
+      batches.push(cur);
+      cur = [];
+      size = 0;
+    }
+    cur.push(d);
+    size += n;
+  }
+  if (cur.length) batches.push(cur);
+  return batches;
+}
+
+/** Read an image file, downscale it and return it as a JPEG data URL (full size + small AI thumbnail). */
+async function imageFileToDataUrls(file: File): Promise<{ full: string; thumb: string }> {
+  const bmp = await createImageBitmap(file);
+  const render = (maxSide: number, quality: number) => {
+    const k = Math.min(1, maxSide / Math.max(bmp.width, bmp.height));
+    const c = document.createElement("canvas");
+    c.width = Math.max(1, Math.round(bmp.width * k));
+    c.height = Math.max(1, Math.round(bmp.height * k));
+    const ctx = c.getContext("2d")!;
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(0, 0, c.width, c.height);
+    ctx.drawImage(bmp, 0, 0, c.width, c.height);
+    return c.toDataURL("image/jpeg", quality);
+  };
+  const out = { full: render(900, 0.88), thumb: render(560, 0.6) };
+  bmp.close?.();
+  return out;
+}
 
 export const PdfImporter: React.FC<PdfImporterProps> = ({ imported, onAdd, onClearAll }) => {
   const [drafts, setDrafts] = useState<DraftQuestion[]>([]);
   const [yearInput, setYearInput] = useState("");
+  const [autoAi, setAutoAi] = useState(true);
   const [busy, setBusy] = useState<null | "extract" | "categorize">(null);
   const [progress, setProgress] = useState("");
   const [message, setMessage] = useState<{ kind: "info" | "error"; text: string } | null>(null);
 
   const update = (id: string, patch: Partial<DraftQuestion>) =>
     setDrafts((prev) => prev.map((d) => (d.id === id ? { ...d, ...patch } : d)));
+
+  /* ---------------- AI labels: subject / topic / difficulty / type / marks ---------------- */
+  /** Returns a human-readable summary. Works on the list it is given, so it can run right after extraction. */
+  const runCategorize = async (todo: DraftQuestion[]): Promise<{ done: number; failed: number; error?: string }> => {
+    let done = 0;
+    let failed = 0;
+    let error: string | undefined;
+    const batches = makeBatches(todo);
+    let processed = 0;
+
+    for (const batch of batches) {
+      setProgress(`AI is labelling questions… ${processed} of ${todo.length}`);
+      try {
+        const res = await fetch("/api/categorize", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            questions: batch.map((d) => ({
+              id: d.id,
+              qNo: d.qNo,
+              marks: d.marks,
+              marksFromHeader: d.marksFromHeader,
+              type: d.type,
+              questionText: d.questionText,
+              options: d.options.map((o) => `(${o.label}) ${o.text}`),
+              images: d.thumbs.slice(0, 2),
+            })),
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const msg =
+            res.status === 404
+              ? "The /api/categorize route was not found. Run the app with `npm run dev` (it now serves /api) or `vercel dev`."
+              : data?.error || `Server returned ${res.status}`;
+          // A missing route / missing key will fail every batch the same way, so stop early.
+          if (res.status === 404 || res.status === 500) {
+            error = msg;
+            failed += todo.length - processed;
+            break;
+          }
+          throw new Error(msg);
+        }
+
+        const byId = new Map<string, AiLabel>((data.results as AiLabel[]).map((r) => [r.id, r]));
+        setDrafts((prev) =>
+          prev.map((d) => {
+            const r = byId.get(d.id);
+            return r
+              ? {
+                  ...d,
+                  subject: r.subject,
+                  topic: r.topic,
+                  difficulty: r.difficulty,
+                  type: r.type,
+                  marks: r.marks,
+                  categorized: true,
+                }
+              : d;
+          })
+        );
+        done += byId.size;
+        failed += (data.failed as string[]).length;
+      } catch (e: any) {
+        error = error ?? e?.message ?? "Categorization failed";
+        failed += batch.length;
+      }
+      processed += batch.length;
+    }
+    return { done, failed, error };
+  };
+
+  const categorizeAll = async () => {
+    const todo = drafts.filter((d) => !d.categorized);
+    if (todo.length === 0) return;
+    setBusy("categorize");
+    setMessage(null);
+    const r = await runCategorize(todo);
+    setBusy(null);
+    setProgress("");
+    setMessage(summary(r));
+  };
+
+  const summary = (r: { done: number; failed: number; error?: string }) =>
+    r.failed || r.error
+      ? ({
+          kind: "error",
+          text: `AI labelled ${r.done}. ${r.failed} could not be labelled${r.error ? ` (${r.error})` : ""}. Click "Categorize with AI" to retry them.`,
+        } as const)
+      : ({ kind: "info", text: `AI labelled ${r.done} questions (subject, topic, difficulty, type, marks). You can still change any label below.` } as const);
 
   /* ---------------- 1. PDFs -> draft questions (all in the browser) ---------------- */
   const handleFiles = async (files: FileList | null) => {
@@ -33,11 +180,11 @@ export const PdfImporter: React.FC<PdfImporterProps> = ({ imported, onAdd, onCle
 
     for (const file of Array.from(files)) {
       try {
-        setProgress(`Reading ${file.name}…`);
-        const pages = await extractPdfPages(file);
-        const lines = dropRepeatedLines(pages);
+        setProgress(`Reading ${file.name} (text + figures)…`);
+        const { pages, figures } = await extractPdf(file);
+        const lines = dropFigureText(dropRepeatedLines(pages), figures);
         const year = yearInput.trim() || file.name.match(/(?:19|20)\d{2}/)?.[0] || "Unknown";
-        const parsed = parseQuestions(lines, { year, source: file.name });
+        const parsed = attachFigures(parseQuestions(lines, { year, source: file.name }), figures);
         if (parsed.length === 0) problems.push(`${file.name}: no questions detected (scanned or image-only PDF?)`);
         found.push(...parsed);
       } catch (e: any) {
@@ -50,74 +197,49 @@ export const PdfImporter: React.FC<PdfImporterProps> = ({ imported, onAdd, onCle
       found.forEach((d) => map.set(d.id, d));
       return Array.from(map.values());
     });
+
+    const withFigures = found.filter((d) => d.images.length > 0).length;
+    const base = `Extracted ${found.length} questions${withFigures ? `, ${withFigures} with figures` : ""}.`;
+
+    if (autoAi && found.length > 0) {
+      setBusy("categorize");
+      const r = await runCategorize(found);
+      const s = summary(r);
+      setMessage({ kind: problems.length || s.kind === "error" ? "error" : "info", text: [base, ...problems, s.text].join(" • ") });
+    } else {
+      setMessage(
+        problems.length
+          ? { kind: "error", text: problems.join(" • ") }
+          : { kind: "info", text: `${base} Review them, then categorize.` }
+      );
+    }
     setBusy(null);
     setProgress("");
-    setMessage(
-      problems.length
-        ? { kind: "error", text: problems.join(" • ") }
-        : { kind: "info", text: `Extracted ${found.length} questions. Review them, then categorize.` }
-    );
   };
 
-  /* ---------------- 2. Gemini labels only: subject / topic / difficulty ---------------- */
-  const categorize = async () => {
-    const todo = drafts.filter((d) => !d.categorized);
-    if (todo.length === 0) return;
-    setBusy("categorize");
-    setMessage(null);
-    let done = 0;
-    let failedTotal = 0;
+  /* ---------------- Figures: remove a wrong crop / add one the detector missed ---------------- */
+  const removeImage = (id: string, idx: number) =>
+    setDrafts((prev) =>
+      prev.map((d) =>
+        d.id === id
+          ? { ...d, images: d.images.filter((_, i) => i !== idx), thumbs: d.thumbs.filter((_, i) => i !== idx) }
+          : d
+      )
+    );
 
+  const addImages = async (id: string, files: FileList | null) => {
+    if (!files || files.length === 0) return;
     try {
-      for (let i = 0; i < todo.length; i += BATCH_SIZE) {
-        const batch = todo.slice(i, i + BATCH_SIZE);
-        setProgress(`Categorizing ${Math.min(i + BATCH_SIZE, todo.length)} of ${todo.length}…`);
-
-        const res = await fetch("/api/categorize", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            questions: batch.map((d) => ({
-              id: d.id,
-              marks: d.marks,
-              type: d.type,
-              questionText: d.questionText,
-              options: d.options.map((o) => `(${o.label}) ${o.text}`),
-            })),
-          }),
-        });
-
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(data?.error || `Server returned ${res.status}`);
-
-        const byId = new Map<string, { subject: string; topic: string; difficulty: number }>(
-          (data.results as any[]).map((r) => [r.id, r])
-        );
-        setDrafts((prev) =>
-          prev.map((d) => {
-            const r = byId.get(d.id);
-            return r
-              ? { ...d, subject: r.subject, topic: r.topic, difficulty: r.difficulty, categorized: true }
-              : d;
-          })
-        );
-        done += byId.size;
-        failedTotal += (data.failed as string[]).length;
-      }
-      setMessage({
-        kind: failedTotal ? "error" : "info",
-        text: failedTotal
-          ? `Categorized ${done}. ${failedTotal} could not be labelled; click Categorize again to retry them.`
-          : `Categorized ${done} questions. You can still change any label below.`,
-      });
-    } catch (e: any) {
-      setMessage({
-        kind: "error",
-        text: `${e?.message || "Categorization failed"}. (Locally, the /api route needs "vercel dev" plus GEMINI_API_KEY.)`,
-      });
-    } finally {
-      setBusy(null);
-      setProgress("");
+      const made = await Promise.all(Array.from(files).map(imageFileToDataUrls));
+      setDrafts((prev) =>
+        prev.map((d) =>
+          d.id === id
+            ? { ...d, images: [...d.images, ...made.map((m) => m.full)], thumbs: [...d.thumbs, ...made.map((m) => m.thumb)] }
+            : d
+        )
+      );
+    } catch {
+      setMessage({ kind: "error", text: "That image could not be read." });
     }
   };
 
@@ -154,8 +276,10 @@ export const PdfImporter: React.FC<PdfImporterProps> = ({ imported, onAdd, onCle
           </div>
           <h2 className="text-xl font-bold font-display text-neutral-900">Import questions from PDF</h2>
           <p className="text-xs text-neutral-500 mt-1 leading-relaxed max-w-2xl">
-            Questions are extracted from your PDFs in the browser, exactly as written. Gemini is only asked to label each
-            one with a subject, topic and difficulty; it never sees a request to rewrite or solve anything.
+            Questions are extracted from your PDFs in the browser, exactly as written, and diagrams, graphs and tables
+            are cropped out as images. Right after import, Gemini labels each question with a subject, topic,
+            difficulty, type (MCQ/MSQ/NAT) and marks. It looks at the figures too, and is never asked to rewrite or
+            solve anything.
           </p>
         </div>
 
@@ -187,6 +311,11 @@ export const PdfImporter: React.FC<PdfImporterProps> = ({ imported, onAdd, onCle
           </label>
         </div>
 
+        <label className="flex items-center gap-2 text-xs text-neutral-600 cursor-pointer select-none">
+          <input type="checkbox" checked={autoAi} onChange={(e) => setAutoAi(e.target.checked)} />
+          Auto-label with AI right after import
+        </label>
+
         {progress && <div className="text-xs font-mono text-neutral-500">{progress}</div>}
         {message && (
           <div
@@ -200,8 +329,9 @@ export const PdfImporter: React.FC<PdfImporterProps> = ({ imported, onAdd, onCle
           </div>
         )}
         <p className="text-[11px] text-neutral-400 leading-relaxed">
-          Works with text-based PDFs. Equations are extracted as plain text, and diagrams are not captured, so check
-          maths-heavy questions in the review list. Scanned PDFs need OCR first.
+          Works with text-based PDFs. Equations are extracted as plain text, so check maths-heavy questions in the review
+          list. Figures are detected automatically; if one is missed or wrong, remove it or add an image on that
+          question. Scanned PDFs need OCR first.
         </p>
       </div>
 
@@ -214,12 +344,12 @@ export const PdfImporter: React.FC<PdfImporterProps> = ({ imported, onAdd, onCle
             </div>
             <div className="flex flex-wrap gap-2">
               <button
-                onClick={categorize}
+                onClick={categorizeAll}
                 disabled={busy !== null || uncategorizedCount === 0}
                 className="flex items-center gap-2 bg-neutral-950 text-white text-xs font-medium py-2 px-4 rounded disabled:opacity-40 cursor-pointer"
               >
                 {busy === "categorize" ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
-                Categorize with Gemini ({uncategorizedCount})
+                Categorize with AI ({uncategorizedCount})
               </button>
               <button
                 onClick={addToBank}
@@ -245,7 +375,15 @@ export const PdfImporter: React.FC<PdfImporterProps> = ({ imported, onAdd, onCle
                   <span className="font-bold text-neutral-800">
                     {d.year} • {d.qNo}
                   </span>
-                  <span className="bg-neutral-100 px-1.5 py-0.5 rounded">{d.type}</span>
+                  <select
+                    value={d.type}
+                    onChange={(e) => update(d.id, { type: e.target.value as DraftQuestion["type"] })}
+                    className="border border-neutral-200 rounded px-1 py-0.5 bg-neutral-100"
+                  >
+                    <option value="MCQ">MCQ</option>
+                    <option value="MSQ">MSQ</option>
+                    <option value="NAT">NAT</option>
+                  </select>
                   <select
                     value={d.marks}
                     onChange={(e) => update(d.id, { marks: Number(e.target.value) })}
@@ -286,6 +424,35 @@ export const PdfImporter: React.FC<PdfImporterProps> = ({ imported, onAdd, onCle
                   ))}
                 </ul>
               )}
+
+              <div className="flex flex-wrap items-start gap-2">
+                {d.images.map((src, i) => (
+                  <div key={i} className="relative border border-neutral-200 rounded p-1 bg-neutral-50">
+                    <img src={src} alt={`Figure ${i + 1}`} className="max-h-40 max-w-full" />
+                    <button
+                      onClick={() => removeImage(d.id, i)}
+                      className="absolute top-1 right-1 bg-white border border-neutral-300 rounded-full p-0.5 text-neutral-500 hover:text-red-600 cursor-pointer"
+                      title="Remove this image"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                ))}
+                <label className="flex items-center gap-1.5 text-[11px] font-mono text-neutral-500 hover:text-neutral-900 border border-dashed border-neutral-300 rounded px-2 py-1.5 cursor-pointer">
+                  <ImagePlus className="w-3.5 h-3.5" />
+                  Add image
+                  <input
+                    type="file"
+                    accept="image/*"
+                    multiple
+                    className="hidden"
+                    onChange={(e) => {
+                      addImages(d.id, e.target.files);
+                      e.target.value = "";
+                    }}
+                  />
+                </label>
+              </div>
 
               <div className="grid grid-cols-1 md:grid-cols-4 gap-2 text-xs">
                 <select

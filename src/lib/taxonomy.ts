@@ -77,6 +77,16 @@ export const TAXONOMY: Record<string, string[]> = {
     "Reasoning Under Uncertainty",
     "Other",
   ],
+  "Volume IX — Outside GATE DA Syllabus": [
+    "Theory of Computation",
+    "Operating Systems",
+    "Computer Networks",
+    "Compiler Design",
+    "Computer Organization & Architecture",
+    "Digital Logic",
+    "Discrete Mathematics",
+    "Other",
+  ],
 };
 
 export const SUBJECTS = Object.keys(TAXONOMY);

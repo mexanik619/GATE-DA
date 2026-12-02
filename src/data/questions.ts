@@ -17,6 +17,7 @@ export interface Question {
   }[];
   correctAnswer: string; // e.g. "C" or numerical value
   solutionDerivation: string; // LaTeX formatted derivation
+  images?: string[]; // figures cropped from an imported PDF (data URLs)
   diagramType?: "venn" | "normal_dist" | "vector_projection" | "optimization_curve" | "bst" | "er_diagram" | "svm_margin" | "alpha_beta";
 }
 

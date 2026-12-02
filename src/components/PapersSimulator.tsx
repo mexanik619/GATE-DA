@@ -3,6 +3,7 @@ import { ExamPaper, historicPapers } from "../data/papers";
 import { Question, generalAptitudeQuestions, getQuestionsForPaper } from "../data/questions";
 import { MathRenderer } from "./MathRenderer";
 import { QuestionDiagram } from "./QuestionDiagram";
+import { QuestionImages } from "./QuestionImages";
 import {
   BookOpen,
   Clock,
@@ -258,6 +259,7 @@ export function PapersSimulator({
                     <QuestionDiagram type={activeTest.questions[activeTest.currentIndex].diagramType!} />
                   </div>
                 )}
+                <QuestionImages images={activeTest.questions[activeTest.currentIndex].images} />
 
                 {/* Multiple choice options */}
                 {activeTest.questions[activeTest.currentIndex].options && (
