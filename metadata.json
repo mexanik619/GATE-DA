@@ -1,6 +1,0 @@
-{
-  "name": "GATE DA Master Question Bank",
-  "description": "A beautifully typeset, interactive, and print-ready comprehensive question bank containing 2,340 mathematically rigorous questions covering the entire GATE Data Science & AI syllabus.",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}

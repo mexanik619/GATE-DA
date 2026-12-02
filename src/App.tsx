@@ -1,6 +1,4 @@
-import React, { useState, useMemo, useEffect } from "react";
-import { jsPDF } from "jspdf";
-import html2canvas from "html2canvas";
+import React, { useState, useMemo, useEffect, lazy, Suspense } from "react";
 import { generalAptitudeQuestions, Question, getQuestionsForPaper, getAllCompiledQuestions } from "./data/questions";
 import { historicPapers } from "./data/papers";
 import { StatsDashboard } from "./components/StatsDashboard";
@@ -8,6 +6,10 @@ import { PrintControls, PrintSettings } from "./components/PrintControls";
 import { MathRenderer } from "./components/MathRenderer";
 import { QuestionDiagram } from "./components/QuestionDiagram";
 import { PapersSimulator } from "./components/PapersSimulator";
+import { loadImported, saveImported, mergeById } from "./lib/importedStore";
+
+// Loaded on demand so pdf.js is not part of the main bundle
+const PdfImporter = lazy(() => import("./components/PdfImporter").then((m) => ({ default: m.PdfImporter })));
 import {
   Book,
   Search,
@@ -28,7 +30,22 @@ import {
 
 export default function App() {
   // Navigation State
-  const [activeTab, setActiveTab] = useState<"interactive" | "typeset" | "papers">("interactive");
+  const [activeTab, setActiveTab] = useState<"interactive" | "typeset" | "papers" | "import">("interactive");
+
+  // Previous-year questions imported from PDFs (stored in this browser)
+  const [importedQuestions, setImportedQuestions] = useState<Question[]>(() => loadImported());
+  const handleAddImported = (qs: Question[]) => {
+    const next = mergeById(importedQuestions, qs);
+    if (!saveImported(next)) {
+      alert("Browser storage is full, so these questions will be lost on refresh. Use Export JSON to keep a copy.");
+    }
+    setImportedQuestions(next);
+  };
+  const handleClearImported = () => {
+    saveImported([]);
+    setImportedQuestions([]);
+    if (selectedPaperId === "ImportedPYQ") setSelectedPaperId("All");
+  };
 
   // Search & Filter State
   const [searchQuery, setSearchQuery] = useState("");
@@ -39,6 +56,9 @@ export default function App() {
   const [selectedPaperId, setSelectedPaperId] = useState<string>("All");
 
   const currentQuestionsPool = useMemo(() => {
+    if (selectedPaperId === "ImportedPYQ") {
+      return importedQuestions;
+    }
     if (selectedPaperId === "RawBasePool") {
       return generalAptitudeQuestions;
     }
@@ -46,13 +66,13 @@ export default function App() {
       return getAllCompiledQuestions();
     }
     return getQuestionsForPaper(selectedPaperId);
-  }, [selectedPaperId]);
+  }, [selectedPaperId, importedQuestions]);
 
   // Unique list of subjects for filter
   const subjects = useMemo(() => {
-    const list = new Set(getAllCompiledQuestions().map((q) => q.subject));
+    const list = new Set([...getAllCompiledQuestions(), ...importedQuestions].map((q) => q.subject));
     return ["All", ...Array.from(list)];
-  }, []);
+  }, [importedQuestions]);
 
   // Custom Selection State for custom assignments
   const [selectedQuestionIds, setSelectedQuestions] = useState<string[]>([]);
@@ -89,11 +109,11 @@ export default function App() {
       "Volume I — General Aptitude": 5,
       "Volume II — Probability & Statistics": 5,
       "Volume III — Linear Algebra": 5,
-      "Volume IV — Calculus": 5,
-      "Volume V — Programming & Data Structures": 5,
-      "Volume VI — Algorithms": 5,
-      "Volume VII — Databases": 5,
-      "Volume VIII — Machine Learning": 5
+      "Volume IV — Calculus & Optimization": 5,
+      "Volume V — Programming, Data Structures & Algorithms": 5,
+      "Volume VI — Database Management Systems": 5,
+      "Volume VII — Machine Learning": 5,
+      "Volume VIII — Artificial Intelligence": 5
     }
   });
 
@@ -115,9 +135,9 @@ export default function App() {
 
   // Unique list of years for filter
   const years = useMemo(() => {
-    const list = new Set(generalAptitudeQuestions.map((q) => q.year));
+    const list = new Set([...generalAptitudeQuestions, ...importedQuestions].map((q) => q.year));
     return ["All", ...Array.from(list).sort((a, b) => b.localeCompare(a))];
-  }, []);
+  }, [importedQuestions]);
 
   // Filtered Questions list
   const filteredQuestions = useMemo(() => {
@@ -229,7 +249,10 @@ export default function App() {
   // Render score stats
   const attemptedCount = Object.keys(isAnswerSubmitted).length;
   const correctCount = Object.keys(isAnswerSubmitted).filter(
-    (id) => userAnswers[id] === generalAptitudeQuestions.find((q) => q.id === id)?.correctAnswer
+    (id) => {
+      const key = currentQuestionsPool.find((q) => q.id === id)?.correctAnswer;
+      return !!key && userAnswers[id] === key;
+    }
   ).length;
 
   return (
@@ -286,13 +309,32 @@ export default function App() {
               <Layout className="w-3.5 h-3.5" />
               Textbook Print Mode
             </button>
+            <button
+              onClick={() => setActiveTab("import")}
+              className={`flex items-center gap-2 py-1.5 px-3 rounded text-xs font-medium transition-all cursor-pointer ${
+                activeTab === "import"
+                  ? "bg-neutral-950 text-white shadow-xs"
+                  : "text-neutral-500 hover:text-neutral-950"
+              }`}
+            >
+              <FileText className="w-3.5 h-3.5" />
+              Import PDFs
+            </button>
           </div>
         </div>
       </header>
 
       {/* CORE WORKSPACE */}
       <main className="flex-1 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 w-full">
-        {activeTab === "papers" ? (
+        {activeTab === "import" ? (
+          <Suspense fallback={<div className="text-xs font-mono text-neutral-400 py-12 text-center">Loading importer…</div>}>
+            <PdfImporter
+              imported={importedQuestions}
+              onAdd={handleAddImported}
+              onClearAll={handleClearImported}
+            />
+          </Suspense>
+        ) : activeTab === "papers" ? (
           <PapersSimulator
             onSelectQuestionsForPrint={(ids) => setSelectedQuestions(ids)}
             onSwitchToTab={(tab) => setActiveTab(tab)}
@@ -358,6 +400,7 @@ export default function App() {
                 >
                   <option value="All">Master Question Bank (Complete Database — 2,340 Qs)</option>
                   <option value="RawBasePool">Raw Question Bank ({generalAptitudeQuestions.length} Unique Base Questions)</option>
+                  <option value="ImportedPYQ">Imported PYQs from PDF ({importedQuestions.length} Qs)</option>
                   <optgroup label="36 Historic Question Papers">
                     {historicPapers.map((paper) => (
                       <option key={paper.id} value={paper.id}>
@@ -369,10 +412,12 @@ export default function App() {
                 {selectedPaperId !== "All" && (
                   <div className="text-[10px] bg-neutral-50 text-neutral-600 rounded p-2 border border-neutral-150 flex flex-col gap-1">
                     <span className="font-semibold text-neutral-900">
-                      Currently studying: {selectedPaperId === "RawBasePool" ? `Raw Question Bank (${generalAptitudeQuestions.length} Qs)` : historicPapers.find(p => p.id === selectedPaperId)?.name}
+                      Currently studying: {selectedPaperId === "ImportedPYQ" ? `Imported PYQs (${importedQuestions.length} Qs)` : selectedPaperId === "RawBasePool" ? `Raw Question Bank (${generalAptitudeQuestions.length} Qs)` : historicPapers.find(p => p.id === selectedPaperId)?.name}
                     </span>
                     <span>
-                      {selectedPaperId === "RawBasePool"
+                      {selectedPaperId === "ImportedPYQ"
+                        ? "Real previous-year questions imported from your PDFs, labelled by subject, topic and difficulty."
+                        : selectedPaperId === "RawBasePool"
                         ? `${generalAptitudeQuestions.length} unique raw questions extracted directly from our exam database with zero repetitions.`
                         : `${getQuestionsForPaper(selectedPaperId).length} weight-balanced, syllabus-compliant questions specifically compiled for this paper.`}
                     </span>
@@ -785,7 +830,9 @@ export default function App() {
                                     </button>
                                   ) : (
                                     <div className="flex items-center gap-1.5 text-xs">
-                                      {isCorrect ? (
+                                      {!q.correctAnswer ? (
+                                        <span className="text-xs font-mono text-neutral-500">No answer key added for this question</span>
+                                      ) : isCorrect ? (
                                         <span className="flex items-center gap-1 text-green-700 font-semibold bg-green-50 px-2 py-1 rounded border border-green-100">
                                           <CheckCircle className="w-4 h-4" />
                                           Correct! (Key: {q.correctAnswer})
@@ -1090,7 +1137,7 @@ export default function App() {
                                         Question {index}
                                       </span>
                                       <span className="bg-neutral-950 text-white px-2 py-0.5 font-bold rounded">
-                                        CORRECT ANSWER: {q.correctAnswer}
+                                        CORRECT ANSWER: {q.correctAnswer || "—"}
                                       </span>
                                     </div>
                                     <div className="text-xs leading-relaxed text-neutral-600 pl-2 border-l-2 border-neutral-300">
@@ -1109,7 +1156,7 @@ export default function App() {
                                   Question {index + 1}
                                 </span>
                                 <span className="bg-neutral-950 text-white px-2 py-0.5 font-bold rounded">
-                                  CORRECT ANSWER: {q.correctAnswer}
+                                  CORRECT ANSWER: {q.correctAnswer || "—"}
                                 </span>
                               </div>
                               
